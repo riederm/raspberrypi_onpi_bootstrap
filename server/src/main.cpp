@@ -1,73 +1,46 @@
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <mqtt/async_client.h>
 
-#include <cerrno>
-#include <cstring>
+#include <atomic>
+#include <chrono>
+#include <csignal>
 #include <iostream>
 #include <string>
 
 namespace {
-constexpr int kDefaultPort = 5555;
-constexpr int kBacklog = 8;
-constexpr size_t kBufferSize = 1024;
+constexpr const char* kDefaultBroker = "tcp://localhost:1883";
+constexpr const char* kClientId = "bootstrap-server";
+constexpr const char* kTopicIn = "bootstrap/in";
+constexpr const char* kTopicOut = "bootstrap/out";
+constexpr int kQos = 1;
+
+std::atomic<bool> g_stop{false};
 }  // namespace
 
 int main(int argc, char** argv) {
-    int port = kDefaultPort;
-    if (argc >= 2) {
-        port = std::stoi(argv[1]);
+    const std::string broker = (argc >= 2) ? argv[1] : kDefaultBroker;
+
+    std::signal(SIGINT, [](int) { g_stop = true; });
+    std::signal(SIGTERM, [](int) { g_stop = true; });
+
+    mqtt::async_client client(broker, kClientId);
+    auto conn_opts = mqtt::connect_options_builder().clean_session().finalize();
+
+    std::cout << "connecting to " << broker << "..." << std::endl;
+    client.start_consuming();
+    client.connect(conn_opts)->wait();
+    client.subscribe(kTopicIn, kQos)->wait();
+    std::cout << "subscribed to '" << kTopicIn << "', echoing to '" << kTopicOut << "'" << std::endl;
+
+    while (!g_stop) {
+        auto msg = client.try_consume_message_for(std::chrono::milliseconds(200));
+        if (!msg) continue;
+        std::cout << "[" << msg->get_topic() << "] " << msg->to_string() << std::endl;
+        client.publish(mqtt::make_message(kTopicOut, msg->get_payload(), kQos, false));
     }
 
-    int server_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (server_fd < 0) {
-        std::cerr << "socket: " << std::strerror(errno) << "\n";
-        return 1;
-    }
-
-    int opt = 1;
-    ::setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = INADDR_ANY;
-    addr.sin_port = htons(port);
-
-    if (::bind(server_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
-        std::cerr << "bind: " << std::strerror(errno) << "\n";
-        ::close(server_fd);
-        return 1;
-    }
-
-    if (::listen(server_fd, kBacklog) < 0) {
-        std::cerr << "listen: " << std::strerror(errno) << "\n";
-        ::close(server_fd);
-        return 1;
-    }
-
-    std::cout << "server listening on port " << port << std::endl;
-
-    while (true) {
-        sockaddr_in client_addr{};
-        socklen_t client_len = sizeof(client_addr);
-        int client_fd = ::accept(server_fd, reinterpret_cast<sockaddr*>(&client_addr), &client_len);
-        if (client_fd < 0) {
-            std::cerr << "accept: " << std::strerror(errno) << "\n";
-            continue;
-        }
-
-        char ip[INET_ADDRSTRLEN];
-        ::inet_ntop(AF_INET, &client_addr.sin_addr, ip, sizeof(ip));
-        std::cout << "client connected: " << ip << std::endl;
-
-        char buffer[kBufferSize];
-        ssize_t n;
-        while ((n = ::recv(client_fd, buffer, sizeof(buffer), 0)) > 0) {
-            ::send(client_fd, buffer, static_cast<size_t>(n), 0);
-        }
-
-        ::close(client_fd);
-        std::cout << "client disconnected" << std::endl;
-    }
+    std::cout << "shutting down" << std::endl;
+    client.unsubscribe(kTopicIn)->wait();
+    client.stop_consuming();
+    client.disconnect()->wait();
+    return 0;
 }

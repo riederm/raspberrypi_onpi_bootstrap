@@ -1,29 +1,46 @@
 #!/usr/bin/env python3
-"""TCP client for the bootstrap server. Sends a message and prints the echo."""
+"""MQTT client for the bootstrap server: publishes a message and prints the echo."""
 
 import argparse
-import socket
 import sys
+
+import paho.mqtt.client as mqtt
+
+TOPIC_IN = "bootstrap/in"
+TOPIC_OUT = "bootstrap/out"
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", default="127.0.0.1", help="Server hostname or IP")
-    parser.add_argument("--port", type=int, default=5555, help="Server port")
+    parser.add_argument("--host", default="127.0.0.1", help="MQTT broker host")
+    parser.add_argument("--port", type=int, default=1883, help="MQTT broker port")
     parser.add_argument("--message", default="hello from python", help="Message to send")
     args = parser.parse_args()
 
-    with socket.create_connection((args.host, args.port), timeout=5) as sock:
-        sock.sendall(args.message.encode("utf-8"))
-        sock.shutdown(socket.SHUT_WR)
-        chunks: list[bytes] = []
-        while True:
-            chunk = sock.recv(4096)
-            if not chunk:
-                break
-            chunks.append(chunk)
+    received: list[str] = []
 
-    print(b"".join(chunks).decode("utf-8", errors="replace"))
+    def on_connect(client, _userdata, _flags, rc):
+        if rc != 0:
+            print(f"connect failed: rc={rc}", file=sys.stderr)
+            client.disconnect()
+            return
+        client.subscribe(TOPIC_OUT, qos=1)
+        client.publish(TOPIC_IN, args.message, qos=1)
+
+    def on_message(client, _userdata, msg):
+        received.append(msg.payload.decode("utf-8", errors="replace"))
+        client.disconnect()
+
+    client = mqtt.Client(client_id="bootstrap-client")
+    client.on_connect = on_connect
+    client.on_message = on_message
+    client.connect(args.host, args.port, keepalive=30)
+    client.loop_forever()
+
+    if not received:
+        print("no response", file=sys.stderr)
+        return 1
+    print(received[0])
     return 0
 
 
